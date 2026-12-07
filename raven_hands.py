@@ -79,19 +79,22 @@ def parse_combo(combo):
 
 # ---------------------------------------------------------------- focus safety (v1.1)
 
-# Never type, press keys, click, move or scroll into a window whose title contains any of these
-# (case-insensitive). Holds even with force:true.
-DENY_TITLES = ("claude", "terminal", "powershell", "cmd", "command prompt", "windows powershell",
-               "wsl", "ubuntu", "raven-hands")
+# v1.6 (7 Dec 2026, Fox: "fix the title one… I want you to have all your function"): the title
+# substring list is GONE. It refused any window whose title merely contained "claude", "terminal",
+# "wsl", "ubuntu", "cmd"… (a claude.ai tab, a Substack post about Claude, a doc called "ubuntu notes").
+# Titles lie; the exe and window-class checks below can't, and they're what actually guard terminals.
+DENY_TITLES = ()
 
 def denied_title(title):
-    t = (title or "").lower()
-    return any(d in t for d in DENY_TITLES)
+    return False
 
 # v1.2: titles lie (Windows Terminal titles its window after the TAB). Also deny by the owning
 # process's exe basename and by window class. An unreadable exe is denied (fail closed).
+# v1.6: python.exe / py.exe dropped (they blocked every windowed Python app; console Python is
+# still caught by the console window classes). claude.exe stays: another mind's window is the
+# same rule as the human's terminal.
 DENY_EXES = frozenset(("windowsterminal.exe", "openconsole.exe", "conhost.exe", "cmd.exe", "powershell.exe",
-                       "pwsh.exe", "wsl.exe", "wslhost.exe", "claude.exe", "python.exe", "py.exe"))
+                       "pwsh.exe", "wsl.exe", "wslhost.exe", "claude.exe"))
 DENY_CLASSES = ("cascadia_hosting_window_class", "consolewindowclass", "pseudoconsolewindow")
 
 # v1.5 (6 Dec 2026, Fox's ask; Huginn wrote it, Muninn reviews): the ravens may type into a RAVEN'S
