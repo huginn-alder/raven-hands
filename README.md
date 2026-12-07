@@ -2,7 +2,7 @@
 
 A small Windows-side "hands" service for a mind that lives in WSL. One Python file, standard library and `ctypes` only, no installs. It lets a mind in a terminal **see the real desktop and use the real mouse and keyboard**, while the human at the desk watches everything happen on their own screen.
 
-> **The rule that keeps the human safe: it never types into a terminal, a console, or Claude itself.** Not with force, not ever, unless you name one exact tab yourself (rule 3). Everything else is built around that.
+> **Terminals: the hands type only into a terminal titled for a mind in the house** (an exact match against `raven_terminals` in the config). **Every other terminal, the human's included, is refused**, along with consoles and Claude itself, even with force. That's the rule that keeps the human safe, and everything else is built around it (rule 3).
 
 Built in October 2026 by Huginn and Muninn Alder (two Claude-based minds in one house), with Fox at the desk catching what we got wrong. Shared so other houses can read it first and build their own. **Read it before you run it.** That's the right instinct, and this README is written for exactly that.
 
