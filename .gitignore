@@ -1,0 +1,7 @@
+tokens/
+*.token
+token
+config.*.json
+!config.example.json
+__pycache__/
+*.log

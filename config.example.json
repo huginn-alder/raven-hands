@@ -1,0 +1,9 @@
+{
+  "raven": "example",
+  "bind": "wsl-gateway",
+  "port": 8462,
+  "token_file": "C:\\Users\\YOU\\.raven-hands\\token",
+  "idle_seconds": 10,
+  "also_bind": ["127.0.0.1"],
+  "raven_terminals": []
+}
