@@ -2,6 +2,15 @@
 
 Run with Windows Python:  py raven_hands.py --config config.example.json
 v1.4: focus order already -> plain -> attach -> ALT (+ESC). DRAFT for review. Stdlib + ctypes only. See ../README.md for the six rules.
+v1.7 (7 Dec 2026, Fox: "Do them all babe"; Huginn built it, Muninn reviews): five additions, no rule changed.
+  /find   read-only  UI Automation: elements of a window by name (and type), in /click's screen coordinates
+  /click  also takes {"name":..,"window"?,"type"?,"index"?} instead of x,y: same lookup, then the SAME
+          _under_check / deny / idle / force / lock / log path as a coordinate click (+ it must hit the window it found)
+  /read   read-only  the screen (or a region) as text, via Windows' own OCR; lines and words with boxes
+  /wait   read-only  poll OCR (or the UIA name lookup) until some text shows up; hard cap 15 s
+  look    /click /key /type /scroll accept {"look": {"radius": px, "settle_ms": n}} and return a PNG crop (base64)
+Anything that ACTS still goes through the old checks. Anything new that only READS behaves like /screen:
+token + on_screen, no idle check, no lock.
 """
 import argparse, base64, hmac, ipaddress, json, os, subprocess, sys, tempfile, threading, time
 from datetime import datetime
@@ -133,6 +142,217 @@ TYPE_CHUNK = 1000  # chars per SendInput batch; foreground re-verified between c
 def chunk_text(text, n=TYPE_CHUNK):
     return [text[i:i + n] for i in range(0, len(text), n)] or [""]
 
+# ---------------------------------------------------------------- v1.7 pure helpers (no Windows needed)
+
+VERSION = "1.8"
+FIND_MAX_RESULTS = 30      # elements returned by /find
+FIND_RAW_CAP = 80          # elements the PowerShell walk collects before it stops (dedupe happens after)
+FIND_TIMEOUT_S = 3.0       # walk budget
+FIND_MAX_DEPTH = 30
+LOOK_RADIUS_DEFAULT, LOOK_RADIUS_MIN, LOOK_RADIUS_MAX = 300, 20, 1500
+LOOK_SETTLE_DEFAULT, LOOK_SETTLE_MAX = 400, 2000
+WAIT_DEFAULT_S, WAIT_MAX_S, WAIT_POLL_PAUSE = 5.0, 15.0, 0.25   # hard cap: the server is single-threaded
+OCR_MAX_DIM = 10000        # Windows.Media.Ocr.OcrEngine.MaxImageDimension
+
+class NotFound(Exception):
+    """Nothing matched (window, element, index). Becomes a 404."""
+
+def _num(v, what):
+    if isinstance(v, bool):
+        raise ValueError(f"{what} must be a number")
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        raise ValueError(f"{what} must be a number")
+
+def parse_region(v):
+    """[l,t,r,b] or 'l,t,r,b' (screen coordinates) -> (l,t,r,b) ints with r>l, b>t."""
+    if isinstance(v, str):
+        v = [p for p in v.replace(" ", "").split(",") if p != ""]
+    if not isinstance(v, (list, tuple)) or len(v) != 4:
+        raise ValueError("region must be [left, top, right, bottom]")
+    l, t, r, b = (int(_num(x, "region value")) for x in v)
+    if r <= l or b <= t:
+        raise ValueError("region needs right > left and bottom > top")
+    return l, t, r, b
+
+def clip_rect(rect, bounds):
+    """Intersection of two (l,t,r,b) rects, or None if empty."""
+    l, t = max(rect[0], bounds[0]), max(rect[1], bounds[1])
+    r, b = min(rect[2], bounds[2]), min(rect[3], bounds[3])
+    return (l, t, r, b) if r > l and b > t else None
+
+def rect_center(r):
+    return ((r[0] + r[2]) // 2, (r[1] + r[3]) // 2)
+
+def look_rect(cx, cy, radius, bounds):
+    """Square of +-radius around a point, clipped to bounds (l,t,r,b). None if wholly off screen."""
+    return clip_rect((cx - radius, cy - radius, cx + radius, cy + radius), bounds)
+
+def parse_look(v):
+    """The optional "look" argument -> (radius, settle_ms) or None. True/{} mean the defaults.
+    Radius and settle are clamped (settle max 2000 ms), never rejected for size; junk types are a 400."""
+    if v is None or v is False:
+        return None
+    if v is True:
+        v = {}
+    if not isinstance(v, dict):
+        raise ValueError('look must be an object like {"radius": 300, "settle_ms": 400}')
+    radius = int(_num(v.get("radius", LOOK_RADIUS_DEFAULT), "look.radius"))
+    settle = int(_num(v.get("settle_ms", LOOK_SETTLE_DEFAULT), "look.settle_ms"))
+    return (max(LOOK_RADIUS_MIN, min(LOOK_RADIUS_MAX, radius)), max(0, min(LOOK_SETTLE_MAX, settle)))
+
+# v1.8 (Muninn's review of v1.7): the same-app rule for click-by-name, narrowed. v1.7 allowed ANY window of the same
+# process over the element; a second window of the same app parked on top slipped through. Now the window under the
+# point must be the found window, OWNED by it (GetWindow GW_OWNER chain), or a menu/popup class.
+# Seen live on Win11 Notepad's Edit menu (7 Dec 2026): class 'Microsoft.UI.Content.PopupWindowSiteBridge', title 'Pop-upHost'
+# (that one is also OWNED by the Notepad window, so it passes the owner rule on its own; the class is listed as well).
+# A popup class counts only from the same process as the found window.
+POPUP_CLASSES = frozenset(c.lower() for c in ("#32768", "PopupHost", "Pop-upHost", "Xaml_WindowedPopupClass",
+                                              "Microsoft.UI.Content.PopupWindowSiteBridge"))
+OWNER_CHAIN_MAX = 8
+
+def covering_verdict(info, want_ref, want_pid=None, popup_classes=POPUP_CLASSES):
+    """The window under a click-by-name point vs the window the element was found in.
+    info = {'ref','cls','pid','owners': [direct owner, its owner, ...]}. -> 'found' | 'owned' | 'popup' | None (None = covered).
+    A popup CLASS passes only when the popup belongs to the SAME PROCESS as the found window (coordinator, 7 Dec);
+    a popup class from another process on top is covered."""
+    if info.get("ref") is not None and info.get("ref") == want_ref:
+        return "found"
+    if want_ref is not None and want_ref in (info.get("owners") or ()):
+        return "owned"
+    if (info.get("cls") or "").strip().lower() in popup_classes and want_pid is not None and info.get("pid") == want_pid:
+        return "popup"
+    return None
+
+def norm_ctype(s):
+    s = str(s or "").strip().lower()
+    return s[len("controltype."):] if s.startswith("controltype.") else s
+
+def match_elements(items, name, ctype=None):
+    """Case-insensitive SUBSTRING on Name, optional exact control type (Button, Edit, MenuItem...)."""
+    needle = (name or "").strip().lower()
+    want = norm_ctype(ctype)
+    out = []
+    for it in items:
+        if needle and needle not in (it.get("name") or "").lower():
+            continue
+        if want and norm_ctype(it.get("type")) != want:
+            continue
+        out.append(it)
+    return out
+
+def rect_contains(outer, inner):
+    return outer[0] <= inner[0] and outer[1] <= inner[1] and outer[2] >= inner[2] and outer[3] >= inner[3]
+
+def dedupe_elements(items):
+    """A Button and the Text label inside it (or a MenuItem and its TextBlock) share a NAME and the label sits inside
+    the button's rectangle: one target, not two. An element is dropped when an earlier one (the walk is pre-order, so
+    outermost first) has the same name and a rectangle that contains it. Same-name elements that are NOT nested stay
+    separate (two 'Close' buttons are a real ambiguity)."""
+    kept = []
+    for it in items:
+        nm = (it.get("name") or "").strip().lower()
+        r = tuple(it["rect"])
+        if any((k.get("name") or "").strip().lower() == nm and rect_contains(tuple(k["rect"]), r) for k in kept):
+            continue
+        kept.append(it)
+    return kept
+
+def elements_to_screen(items, vs):
+    """Absolute virtual-desktop rects -> /click's default 'screen' space (origin = top-left of the
+    all-monitors image). Elements whose centre is off the virtual screen are dropped (can't be clicked)."""
+    vb = (vs["left"], vs["top"], vs["left"] + vs["width"], vs["top"] + vs["height"])
+    out = []
+    for it in items:
+        r = tuple(it["rect"])
+        cx, cy = rect_center(r)
+        if not (vb[0] <= cx < vb[2] and vb[1] <= cy < vb[3]):
+            continue
+        out.append({"name": it.get("name", ""), "type": it.get("type", ""), "id": it.get("id", ""),
+                    "rect": [r[0] - vs["left"], r[1] - vs["top"], r[2] - vs["left"], r[3] - vs["top"]],
+                    "center": [cx - vs["left"], cy - vs["top"]]})
+    return out
+
+def number_elements(els):
+    return [dict(e, index=i) for i, e in enumerate(els)]
+
+def pick_element(els, index):
+    """-> (element, None) or (None, (status, message)). More than one match and no index is a 409, never a guess.
+    index is 0-based into the list /find returns."""
+    if not els:
+        return None, (404, "no element matches")
+    if index is None:
+        if len(els) > 1:
+            return None, (409, f"{len(els)} elements match; pass index (0-{len(els) - 1}) or narrow the name/type/window")
+        return els[0], None
+    if isinstance(index, bool):
+        raise ValueError("index must be a whole number")
+    try:
+        i = int(index)
+    except (TypeError, ValueError):
+        raise ValueError("index must be a whole number")
+    if not 0 <= i < len(els):
+        return None, (404, f"index {i} out of range: {len(els)} match(es), 0-{len(els) - 1}")
+    return els[i], None
+
+def parse_uia(text):
+    """Output of the UIA PowerShell walk (one JSON object) -> {'items': [{name,type,id,rect}], 'truncated', ...}."""
+    s = (text or "").strip().lstrip("﻿")
+    if not s.startswith("{"):
+        i = s.find("{")
+        if i < 0:
+            raise RuntimeError(f"UIA walk gave no JSON: {s[:200]!r}")
+        s = s[i:]
+    raw = json.loads(s)
+    items = []
+    for e in raw.get("items") or []:
+        items.append({"name": e.get("name", ""), "type": e.get("type", ""), "id": e.get("id", ""),
+                      "rect": (int(e["l"]), int(e["t"]), int(e["r"]), int(e["b"]))})
+    return {"items": items, "truncated": bool(raw.get("truncated")), "depth_limited": bool(raw.get("depth_limited")),
+            "walked": int(raw.get("walked") or 0), "ms": int(raw.get("ms") or 0)}
+
+def parse_ocr(raw, origin, scale=1.0):
+    """OCR PowerShell output {'lines':[{'text','words':[{'t','x','y','w','h'}]}]} in IMAGE pixels ->
+    lines in screen coordinates. origin = (x, y) of the image's top-left in screen space; scale = how much
+    the image was enlarged before recognition. Line box = union of its word boxes."""
+    ox, oy = origin
+    sc = float(scale) or 1.0
+    def box(x, y, w, h):
+        l, t = ox + round(x / sc), oy + round(y / sc)
+        return [l, t, ox + round((x + w) / sc), oy + round((y + h) / sc)]
+    lines = []
+    for ln in raw.get("lines") or []:
+        words = []
+        for wd in ln.get("words") or []:
+            r = box(wd["x"], wd["y"], wd["w"], wd["h"])
+            words.append({"text": wd.get("t", ""), "rect": r, "center": list(rect_center(r))})
+        if not words:
+            continue
+        r = [min(w["rect"][0] for w in words), min(w["rect"][1] for w in words),
+             max(w["rect"][2] for w in words), max(w["rect"][3] for w in words)]
+        lines.append({"text": ln.get("text", ""), "rect": r, "center": list(rect_center(r)), "words": words})
+    return lines
+
+def norm_text(s):
+    return " ".join(str(s).lower().split())
+
+def find_text(needle, lines):
+    """Case-insensitive, whitespace-collapsed substring. -> (found, [lines containing it], kind) where kind is
+    'line' (inside one line), 'multiline' (spans lines; no single box) or None."""
+    n = norm_text(needle)
+    if not n:
+        raise ValueError("text must not be empty")
+    hits = [ln for ln in lines if n in norm_text(ln["text"])]
+    if hits:
+        return True, hits, "line"
+    if n in norm_text(" ".join(ln["text"] for ln in lines)):
+        return True, [], "multiline"
+    return False, [], None
+
+def b64_text(s):
+    return base64.b64encode(str(s or "").encode("utf-8")).decode()
+
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN = 76, 77, 78, 79
 
@@ -163,6 +383,8 @@ FOCUS_STEP_PAUSE = 0.05     # let a focus change land before it is verified
 FOCUS_VERIFY_WAIT = 0.3     # then poll up to this long before calling a step failed (Huginn)
 FOCUS_RECENT = 0.5          # /type sleeps a little first if /focus was this recent
 FOCUS_RECENT_PAUSE = 0.1
+TYPE_DELAY_DEFAULT = 15     # v1.8: ms between characters. Needed: the Windows 11 Notepad garbles 16-char bursts (0 here = off)
+PASTE_SETTLE = 0.25         # v1.8: after ctrl+v, before the clipboard is put back
 
 # ---------------------------------------------------------------- Windows layer
 
@@ -171,6 +393,24 @@ def powershell(script, timeout=20):
                        capture_output=True, text=True, timeout=timeout)
     if r.returncode != 0:
         raise RuntimeError(r.stderr.strip()[:300] or "powershell failed")
+    return r.stdout
+
+PS_DIR = os.path.dirname(os.path.abspath(__file__))
+
+def powershell_file(script_name, args, timeout=20):
+    """v1.7: the longer PowerShell lives in .ps1 files NEXT TO this server (rh_capture.ps1, rh_ocr.ps1, rh_uia.ps1),
+    run with -File and named parameters. No -EncodedCommand, no script text assembled from caller input, and the
+    capture / OCR halves are separate files because capture+resize+encode in one script is what Defender's AMSI
+    flags as an infostealer (Muninn, August). -ExecutionPolicy Bypass is process-scoped and only lets these local files run."""
+    path = os.path.join(PS_DIR, script_name)
+    if not os.path.exists(path):
+        raise RuntimeError(f"{script_name} is missing next to raven_hands.py (copy all rh_*.ps1 files into app\\)")
+    cmd = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", path]
+    for k, v in args:
+        cmd += [f"-{k}", str(v)]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    if r.returncode != 0:
+        raise RuntimeError(((r.stderr or "") + (r.stdout or "")).strip()[:600] or f"{script_name} failed")
     return r.stdout
 
 class WinApi:
@@ -243,6 +483,8 @@ class WinApi:
         self.k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
         self.k32.CloseHandle.argtypes = (wintypes.HANDLE,)
         self.k32.CloseHandle.restype = wintypes.BOOL
+        self.u32.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
+        self.u32.GetWindowRect.restype = wintypes.BOOL
         self.u32.GetSystemMetrics.argtypes = (ctypes.c_int,)
         self.u32.GetSystemMetrics.restype = ctypes.c_int
         # Monitors: EnumDisplayMonitors in our own (DPI-aware) process. Same enumeration order .NET's
@@ -340,11 +582,30 @@ class WinApi:
         finally:
             self.k32.CloseHandle(h)
 
+    def _pid(self, hwnd):
+        pid = self.w.DWORD()
+        self.u32.GetWindowThreadProcessId(hwnd, self.c.byref(pid))
+        return pid.value or None
+
+    def _owners(self, hwnd):
+        """v1.8: the owner chain (GetWindow GW_OWNER, repeated), nearest first, at most OWNER_CHAIN_MAX long."""
+        out, h = [], hwnd
+        for _ in range(OWNER_CHAIN_MAX):
+            h = self.u32.GetWindow(h, 4)   # GW_OWNER
+            if not h or h in out:
+                break
+            out.append(h)
+        return out
+
     def _info(self, hwnd):
-        """{'title','exe','cls','ref'}. No window at all -> exe None (so it is denied)."""
+        """{'title','exe','cls','ref','pid','owners'}. No window at all -> exe None (so it is denied)."""
         if not hwnd:
-            return {"title": "", "exe": None, "cls": "", "ref": None}
-        return {"title": self._title(hwnd), "exe": self._exe(hwnd), "cls": self._class(hwnd), "ref": hwnd}
+            return {"title": "", "exe": None, "cls": "", "ref": None, "pid": None, "owners": []}
+        return {"title": self._title(hwnd), "exe": self._exe(hwnd), "cls": self._class(hwnd), "ref": hwnd,
+                "pid": self._pid(hwnd), "owners": self._owners(hwnd)}
+
+    def pid_of(self, ref):
+        return self._pid(ref) if ref else None
 
     def foreground_title(self):
         return self._title(self.u32.GetForegroundWindow())
@@ -486,12 +747,13 @@ class WinApi:
             ev += self._char_events(ch)
         return ev
 
-    def _text_batches(self, text):
-        """Event lists of <= TYPE_BATCH_EVENTS, never splitting a character's down/up pairs."""
+    def _text_batches(self, text, per_char=False):
+        """Event lists of <= TYPE_BATCH_EVENTS, never splitting a character's down/up pairs.
+        v1.8: per_char=True makes every character its own batch (type_delay_ms mode)."""
         batch = []
         for ch in text:
             ce = self._char_events(ch)
-            if batch and len(batch) + len(ce) > TYPE_BATCH_EVENTS:
+            if batch and (per_char or len(batch) + len(ce) > TYPE_BATCH_EVENTS):
                 yield batch
                 batch = []
             batch += ce
@@ -509,7 +771,7 @@ class WinApi:
                     pass
             raise InputBlocked("input blocked")
 
-    def type_text(self, text, between=None):
+    def type_text(self, text, between=None, delay_ms=0):
         """Chunks (<= TYPE_CHUNK chars) are re-verified via between(chars_done); inside a chunk,
         typing goes out in small batches (<= 16 chars / 32 events) with a short pause, because one
         giant SendInput overflowed the target's queue and left the last key repeating (v1.2 live).
@@ -520,10 +782,12 @@ class WinApi:
         # human click mid-type stops us within one batch instead of following her click.
         done = 0
         first = True
+        per_char = delay_ms > 0   # v1.8 type_delay_ms: one character per SendInput, delay_ms between them
+        pause = max(TYPE_BATCH_PAUSE, delay_ms / 1000.0)
         for chunk in chunk_text(text):
-            for batch in self._text_batches(chunk):
+            for batch in self._text_batches(chunk, per_char):
                 if not first:
-                    time.sleep(TYPE_BATCH_PAUSE)
+                    time.sleep(pause)
                     if between:
                         stop = between(done)
                         if stop:
@@ -561,12 +825,82 @@ class WinApi:
         finally:
             os.remove(out)
 
+    # -- v1.7: windows by reference (refs stay opaque; they only go to GetWindowRect and the UIA walk)
+    def foreground_ref(self):
+        return self.u32.GetForegroundWindow() or None
+
+    def find_window(self, sub):
+        """First visible titled window (z-order, so the foreground one if it matches) whose title contains sub."""
+        s = sub.strip().lower()
+        for hwnd, title in self._top_windows():
+            if s in title.lower():
+                return hwnd
+        return None
+
+    def title_of(self, ref):
+        return self._title(ref)
+
+    def window_rect(self, ref):
+        """The VISIBLE bounds of a window. v1.8: DWMWA_EXTENDED_FRAME_BOUNDS (9) excludes the invisible resize borders
+        Windows 11 adds around a window, which showed a few pixels of whatever lay behind in a look crop. Falls back
+        to GetWindowRect when DWM can't answer."""
+        r = self.w.RECT()
+        try:
+            if self.c.windll.dwmapi.DwmGetWindowAttribute(self.w.HWND(ref), 9, self.c.byref(r), self.c.sizeof(r)) == 0 \
+                    and r.right > r.left and r.bottom > r.top:
+                return (r.left, r.top, r.right, r.bottom)
+        except Exception:
+            pass
+        if not self.u32.GetWindowRect(ref, self.c.byref(r)):
+            return None
+        return (r.left, r.top, r.right, r.bottom)
+
+    # -- v1.7: PNG crop of an absolute virtual-desktop rectangle. PowerShell only captures to a file (rh_capture.ps1);
+    #    reading the bytes back is Python's job.
+    def _capture_to(self, l, t, w, h, out):
+        powershell_file("rh_capture.ps1", [("L", int(l)), ("T", int(t)), ("W", int(w)), ("H", int(h)), ("Out", out)], timeout=20)
+
+    def capture_rect(self, l, t, w, h):
+        out = os.path.join(tempfile.gettempdir(), f"raven_hands_{os.getpid()}_crop.png")
+        try:
+            self._capture_to(l, t, w, h, out)
+            with open(out, "rb") as f:
+                return f.read()
+        finally:
+            if os.path.exists(out):
+                os.remove(out)
+
+    # -- v1.7: Windows built-in OCR (Windows.Media.Ocr via rh_ocr.ps1). Two steps, two scripts: capture to a file,
+    #    then recognise that file. -> raw dict in IMAGE pixels
+    def ocr_rect(self, l, t, w, h):
+        out = os.path.join(tempfile.gettempdir(), f"raven_hands_{os.getpid()}_ocr.png")
+        try:
+            self._capture_to(l, t, w, h, out)
+            text = powershell_file("rh_ocr.ps1", [("Path", out)], timeout=30)
+        finally:
+            if os.path.exists(out):
+                os.remove(out)
+        s = text.strip()
+        if not s.startswith("{"):
+            raise RuntimeError(f"OCR gave no JSON: {s[:200]!r}")
+        return json.loads(s)
+
+    # -- v1.7: UI Automation walk of one window (rh_uia.ps1). -> parse_uia() dict with ABSOLUTE virtual-desktop rects
+    def ui_find(self, ref, name, ctype, budget=FIND_TIMEOUT_S, depth=FIND_MAX_DEPTH, cap=FIND_RAW_CAP):
+        return parse_uia(powershell_file("rh_uia.ps1", [("Hwnd", int(ref)), ("NameB64", b64_text(name.strip()) or "_"),
+                                                          ("TypeB64", b64_text(norm_ctype(ctype)) or "_"),
+                                                          ("Deadline", float(budget)), ("Depth", int(depth)), ("Cap", int(cap))],
+                                         timeout=budget + 15))
+
     def clipboard_get(self):
         out = powershell("$t=Get-Clipboard -Raw; if($null -eq $t){$t=''};"
                          "[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($t))")
         return base64.b64decode(out.strip()).decode("utf-8")
 
     def clipboard_set(self, text):
+        if text == "":   # v1.8: Set-Clipboard refuses an empty string ("Value cannot be null"); $null clears. /type paste needs this to restore an empty clipboard.
+            powershell("Set-Clipboard -Value $null")
+            return
         b64 = base64.b64encode(text.encode("utf-8")).decode()
         powershell(f"Set-Clipboard -Value ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b64}')))")
 
@@ -642,11 +976,16 @@ class MouseLock:
 class Service:
     ACTIONS = {"/click", "/move", "/scroll", "/type", "/key", "/clipboard", "/focus"}  # idle-checked
     ROUTES = {("GET", "/status"), ("GET", "/screen"), ("GET", "/windows"), ("POST", "/focus"), ("GET", "/clipboard"), ("POST", "/clipboard"),
-              ("POST", "/click"), ("POST", "/move"), ("POST", "/scroll"), ("POST", "/type"), ("POST", "/key")}
+              ("POST", "/click"), ("POST", "/move"), ("POST", "/scroll"), ("POST", "/type"), ("POST", "/key"),
+              # v1.7: read-only (behave like /screen). GET with a query string or POST with a JSON body.
+              ("GET", "/find"), ("POST", "/find"), ("GET", "/read"), ("POST", "/read"),
+              ("GET", "/wait"), ("POST", "/wait")}
+    READ_ONLY = {"/find", "/read", "/wait"}  # token + on_screen only: no idle check, no mouse lock, no deny-list
 
     def __init__(self, cfg, token, win, log, bound="?"):
         self.raven, self.token, self.win, self.log, self.bound = cfg["raven"], token, win, log, bound
         self.idle_limit = float(cfg.get("idle_seconds", 60))
+        self.type_delay_ms = float(cfg.get("type_delay_ms", TYPE_DELAY_DEFAULT))   # v1.8: 0 = old behaviour (batches of 16); >0 = one char per SendInput, that many ms apart
         self.own_window = None  # (t0, t1): ticks spanning our own last injection (Huginn's fix)
         lock_path = cfg.get("lock_path", r"C:\Users\Public\RavenHands\mouse.lock")
         self.lock = MouseLock(lock_path, self.raven, float(cfg.get("lock_ttl", 15)))
@@ -703,7 +1042,7 @@ class Service:
             args.update(data)
         if path == "/status":
             idle = self.human_idle_seconds()
-            return self._ok({"raven": self.raven, "session": self.win.session_id(),
+            return self._ok({"raven": self.raven, "version": VERSION, "session": self.win.session_id(),
                              "active_console_session": self.win.active_console_session(),
                              "on_screen": self.on_screen(), "idle_seconds": idle,
                              "last_input_was_us": idle is None, "bound": self.bound,
@@ -730,6 +1069,8 @@ class Service:
                 origin = (mons[int(mon)]["left"], mons[int(mon)]["top"])
             return (200, "image/png", self.win.screenshot(mon), "png",
                     {"X-Screen-Origin": f"{origin[0]},{origin[1]}"})
+        if path in self.READ_ONLY:  # v1.7: looking isn't touching (same footing as /screen)
+            return self._read_only(path, args)
         if self.human_active():
             if not force:
                 return self._err(409, "human active")
@@ -751,14 +1092,15 @@ class Service:
     def _refusal(self, info, reason):
         return f"refused: window {info.get('title')!r} is on the never-type list (matched {reason})"
 
-    def _check_fg(self, d):
+    def _check_fg(self, d, quiet=False):
         """Foreground must be on-target and not never-type. -> (info, status, msg); status None = ok."""
         exp = d.get("expect_window")
         if not isinstance(exp, str) or not exp.strip():
             raise ValueError("expect_window is required (substring of the target window title)")
         info = self.win.foreground_info()
         title = info["title"]
-        self.log.write(f"foreground={title!r} exe={info.get('exe')!r} class={info.get('cls')!r}")
+        if not quiet:
+            self.log.write(f"foreground={title!r} exe={info.get('exe')!r} class={info.get('cls')!r}")
         why = deny_reason(info)
         if why:
             return info, 403, self._refusal(info, why)
@@ -835,31 +1177,56 @@ class Service:
             return x, y
         raise ValueError("space must be screen, monitor or virtual")
 
-    def _under_check(self, ax, ay):
+    def _under_check(self, ax, ay, want=None):
         """For /click /move /scroll: refuse when the window under the (absolute) point is never-touch.
+        v1.8: want = the REF of the window an element was found in (click-by-name only). The window under the
+        point must be that window, OWNED by it (owner chain), or a menu/popup class (POPUP_CLASSES). Anything
+        else on top, even another window of the same app, means the element is covered: 409, no click.
+        want = (ref, pid); a popup class passes only from the same pid as the found window.
+        The deny-list runs first. By-name checks log the class and verdict seen, so new popup classes show up.
         -> (under_title, error-response or None)."""
         info = self.win.info_under(ax, ay)
         why = deny_reason(info)
         if why:
             return info["title"], self._err(403, self._refusal(info, why))
+        if want is not None:
+            verdict = covering_verdict(info, want[0], want[1])
+            self.log.write(f"covering check: under class={info.get('cls')!r} title={info.get('title')!r} verdict={verdict or 'COVERED'}")
+            if verdict is None:
+                return info["title"], self._err(409, f"element is covered: the window at that point is {info['title']!r} "
+                                                     f"(class {info.get('cls')!r}), not the window it was found in, "
+                                                     "a window it owns, or a menu/popup")
         return info["title"], None
 
     def _action(self, method, path, d):
         w = self.win
         t0 = w.tick_now()
         extra = {}
+        look = parse_look(d.get("look")) if path in ("/click", "/key", "/type", "/scroll") else None  # bad look = 400 BEFORE acting
+        point = None
         if path == "/click":
             button = d.get("button", "left")
             if button not in ("left", "right"):
                 raise ValueError("button must be left or right")
-            ax, ay = self._abs(d)
-            under, err = self._under_check(ax, ay)
+            want, elem = None, None
+            if d.get("name") is not None:   # v1.7: by name. Resolve, then the SAME checks as a coordinate click.
+                if "x" in d or "y" in d:
+                    raise ValueError("give name or x,y, not both")
+                ax, ay, want, elem, err = self._resolve_name(d)
+                if err:
+                    return err
+            else:
+                ax, ay = self._abs(d)
+            under, err = self._under_check(ax, ay, want)
             if err:
                 return err
             w.click(ax, ay, button, bool(d.get("double", False)))
             fg = w.foreground_info()["title"]
-            self.log.write(f"under={under!r} foreground={fg!r} at={ax},{ay}")
+            self.log.write(f"under={under!r} foreground={fg!r} at={ax},{ay}" + (f" by-name={d['name']!r} element={elem['name']!r}/{elem['type']}" if elem else ""))
             extra = {"under": under, "foreground": fg, "at": [ax, ay]}
+            if elem:
+                extra["element"] = elem
+            point = (ax, ay)
         elif path == "/move":
             ax, ay = self._abs(d)
             _, err = self._under_check(ax, ay)
@@ -869,24 +1236,35 @@ class Service:
             extra = {"at": [ax, ay]}
         elif path == "/scroll":
             ax, ay = self._abs(d)
-            _, err = self._under_check(ax, ay)
+            under, err = self._under_check(ax, ay)
             if err:
                 return err
             w.scroll(ax, ay, int(d["amount"]))
-            extra = {"at": [ax, ay]}
+            fg = w.foreground_info()["title"]
+            self.log.write(f"under={under!r} foreground={fg!r} at={ax},{ay} amount={int(d['amount'])}")   # v1.8: as /click does
+            extra = {"under": under, "foreground": fg, "at": [ax, ay]}
+            point = (ax, ay)
         elif path == "/type":
             if not isinstance(d["text"], str):
                 raise TypeError("text must be a string")
+            delay = d.get("type_delay_ms", self.type_delay_ms)
+            if isinstance(delay, bool) or not isinstance(delay, (int, float)) or not 0 <= delay <= 200:
+                raise ValueError("type_delay_ms must be a number from 0 to 200")
+            paste = d.get("paste", False)
+            if not isinstance(paste, bool):
+                raise ValueError("paste must be true or false")
             _, err = self._expect(d)
             if err:
                 return err
+            if paste:   # v1.8: clipboard text + ctrl+v, then put the previous clipboard TEXT back
+                return self._paste(d, t0, look)
             def between(done):  # before every batch: a human touched input? then foreground + deny
                 tw = getattr(w, "typing_window", None)
                 if tw and w.last_input_tick() > tw[1]:
                     return (409, f"typing stopped after about {done} keys: a human touched the mouse or keyboard")
-                _, status, msg = self._check_fg(d)
+                _, status, msg = self._check_fg(d, quiet=True)   # v1.8: quiet, a per-character mode would flood the log
                 return (status, f"typing stopped after about {done} keys: {msg}") if status else None
-            stop = w.type_text(d["text"], between)
+            stop = w.type_text(d["text"], between, delay_ms=delay)
             if stop:
                 self._injected(t0)
                 return self._err(*stop)
@@ -923,7 +1301,213 @@ class Service:
             w.clipboard_set(d["text"])
             return self._ok({"ok": True})
         self._injected(t0)
+        if look:  # v1.7 act-then-look: the action is DONE and reported; a failed look never undoes that
+            extra.update(self._look(look, point))
         return self._ok({"ok": True, **extra})
+
+    def _paste(self, d, t0, look):
+        """v1.8 /type {"paste": true}: set the clipboard, ctrl+v into the (already verified) foreground window,
+        restore what the clipboard held. Text only: an image or file on the clipboard cannot be saved this way,
+        and comes back as an EMPTY clipboard (reported as clipboard_restored: false). The foreground is
+        re-checked after the clipboard write, because the PowerShell call takes a moment."""
+        w = self.win
+        try:
+            before = w.clipboard_get()
+        except Exception as e:
+            return self._err(500, f"paste: could not read the clipboard first, nothing sent: {e}")
+        restored = False
+        try:
+            w.clipboard_set(d["text"])
+            _, status, msg = self._check_fg(d, quiet=True)
+            if status:
+                return self._err(status, f"paste stopped: {msg}")
+            mods, vk = parse_combo("ctrl+v")
+            w.press(mods, vk)
+            time.sleep(PASTE_SETTLE)   # let the target read the clipboard before it is replaced
+        finally:
+            try:
+                w.clipboard_set(before)
+                restored = True
+            except Exception as e:
+                self.log.write(f"paste: clipboard restore failed: {e}")
+        self._injected(t0)
+        extra = {"pasted": len(d["text"]), "clipboard_restored": restored and bool(before)}
+        if look:
+            extra.update(self._look(look, None))
+        return self._ok({"ok": True, **extra})
+
+    # ------------------------------------------------------------ v1.7: look, find, read, wait
+
+    def _look(self, look, point):
+        """-> {'look': {...}} or {'look_error': msg}. point = absolute (x, y) of the click/scroll, or None for
+        key/type (then the crop is the foreground window)."""
+        radius, settle_ms = look
+        w = self.win
+        try:
+            time.sleep(settle_ms / 1000.0)
+            vs = w.virtual_screen()
+            vb = (vs["left"], vs["top"], vs["left"] + vs["width"], vs["top"] + vs["height"])
+            if point is not None:
+                rect = look_rect(point[0], point[1], radius, vb)
+            else:
+                ref = w.foreground_ref()
+                wr = w.window_rect(ref) if ref else None
+                rect = clip_rect(wr, vb) if wr else None
+            if not rect:
+                return {"look_error": "nothing on screen to look at"}
+            png = w.capture_rect(rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1])
+            return {"look": {"png_b64": base64.b64encode(png).decode(), "width": rect[2] - rect[0],
+                             "height": rect[3] - rect[1], "settle_ms": settle_ms,
+                             "origin": {"space": "screen", "x": rect[0] - vs["left"], "y": rect[1] - vs["top"]},
+                             "around": "point" if point is not None else "foreground window",
+                             "radius": radius if point is not None else None}}
+        except Exception as e:
+            self.log.write(f"look failed: {e}")
+            return {"look_error": str(e)[:300]}
+
+    def _err_data(self, status, msg, **data):
+        return status, "application/json", self._j({"error": msg, **data}), msg
+
+    def _find_elements(self, args, budget=FIND_TIMEOUT_S):
+        """The UI Automation lookup shared by /find, click-by-name and /wait by=name.
+        -> (window ref, window title, elements in screen space (numbered), truncated). Raises NotFound / ValueError."""
+        name, ctype, win = args.get("name"), args.get("type"), args.get("window")
+        if name is None:
+            name = ""
+        if not isinstance(name, str) or (ctype is not None and not isinstance(ctype, str)):
+            raise ValueError("name and type must be strings")
+        if not name.strip() and not ctype:
+            raise ValueError("name is required (or a control type to list)")
+        if win is not None:
+            if not isinstance(win, str) or not win.strip():
+                raise ValueError("window must be a non-empty string (part of the window title)")
+            ref = self.win.find_window(win)
+            if not ref:
+                raise NotFound(f"no visible window matching {win!r}")
+        else:
+            ref = self.win.foreground_ref()
+            if not ref:
+                raise NotFound("no foreground window")
+        raw = self.win.ui_find(ref, name, ctype, budget)
+        items = dedupe_elements(match_elements(raw["items"], name, ctype))  # re-filtered here: the match rule lives in Python
+        els = elements_to_screen(items, self.win.virtual_screen())
+        truncated = bool(raw.get("truncated")) or len(els) > FIND_MAX_RESULTS
+        els = number_elements(els[:FIND_MAX_RESULTS])
+        return ref, self.win.title_of(ref), els, truncated, bool(raw.get("depth_limited"))
+
+    def _resolve_name(self, d):
+        """click-by-name. -> (abs x, abs y, (window ref, pid), element, None) or (None,)*4 + (error response,).
+        Ambiguity (several matches, no index) is a 409 listing the candidates; so is a walk that was cut short
+        by time or by the result cap while no index was given (a lone match then proves nothing)."""
+        try:
+            ref, _title, els, truncated, _dl = self._find_elements(d)
+        except NotFound as e:
+            return None, None, None, None, self._err(404, str(e))
+        index = d.get("index")
+        el, bad = pick_element(els, index)
+        if not bad and truncated and index is None:
+            bad = (409, "the search was cut short (time or result cap), so one match is not proof of the only match; "
+                        "pass index, narrow the name/type/window")
+        if bad:
+            status, msg = bad
+            if status == 409:
+                return None, None, None, None, self._err_data(409, msg, candidates=els, truncated=truncated)
+            return None, None, None, None, self._err(status, msg)
+        vs = self.win.virtual_screen()
+        return el["center"][0] + vs["left"], el["center"][1] + vs["top"], (ref, self.win.pid_of(ref)), el, None
+
+    def _read_only(self, path, args):
+        try:
+            return {"/find": self._route_find, "/read": self._route_read, "/wait": self._route_wait}[path](args)
+        except NotFound as e:
+            return self._err(404, str(e))
+        except (KeyError, ValueError, TypeError) as e:
+            return self._err(400, f"bad arguments: {e}")
+
+    def _route_find(self, args):
+        ref, title, els, truncated, depth_limited = self._find_elements(args)
+        return self._ok({"window": title, "space": "screen", "count": len(els), "truncated": truncated,
+                         "depth_limited": depth_limited, "elements": els},
+                        note=f"found {len(els)}" + (" (truncated)" if truncated else ""))
+
+    def _ocr_rect_abs(self, args):
+        """region (screen coords) or monitor -> absolute virtual rect (l,t,r,b), clipped to the desktop."""
+        vs = self.win.virtual_screen()
+        vb = (vs["left"], vs["top"], vs["left"] + vs["width"], vs["top"] + vs["height"])
+        region, mon = args.get("region"), args.get("monitor", "all")
+        mon = "all" if mon in (None, "") else str(mon)
+        if region not in (None, "", []):
+            if mon != "all":
+                raise ValueError("give region (screen coordinates) or monitor, not both")
+            l, t, r, b = parse_region(region)
+            rect = clip_rect((l + vs["left"], t + vs["top"], r + vs["left"], b + vs["top"]), vb)
+            if not rect:
+                raise ValueError("region is outside the screen")
+            return rect
+        if mon == "all":
+            return vb
+        if not mon.isdigit():
+            raise ValueError("monitor must be all or a number")
+        mons = self.win.monitors()
+        if int(mon) >= len(mons):
+            raise ValueError(f"no monitor {mon}; there are {len(mons)}")
+        m = mons[int(mon)]
+        return (m["left"], m["top"], m["left"] + m["width"], m["top"] + m["height"])
+
+    def _ocr_lines(self, rect):
+        vs = self.win.virtual_screen()
+        l, t, r, b = rect
+        if (r - l) > OCR_MAX_DIM or (b - t) > OCR_MAX_DIM:
+            raise ValueError(f"area too large for OCR (max {OCR_MAX_DIM}px a side): use region or one monitor")
+        raw = self.win.ocr_rect(l, t, r - l, b - t)
+        return raw, parse_ocr(raw, (l - vs["left"], t - vs["top"]))
+
+    def _route_read(self, args):
+        rect = self._ocr_rect_abs(args)
+        raw, lines = self._ocr_lines(rect)
+        vs = self.win.virtual_screen()
+        words = str(args.get("words", "true")).lower() not in ("false", "0", "no")
+        if not words:
+            lines = [{k: v for k, v in ln.items() if k != "words"} for ln in lines]
+        return self._ok({"space": "screen", "lang": raw.get("lang"),
+                         "region": [rect[0] - vs["left"], rect[1] - vs["top"], rect[2] - vs["left"], rect[3] - vs["top"]],
+                         "text": "\n".join(ln["text"] for ln in lines), "lines": lines},
+                        note=f"read {len(lines)} lines")
+
+    def _route_wait(self, args):
+        text = args.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("text is required")
+        timeout = max(0.0, min(WAIT_MAX_S, _num(args.get("timeout_s", WAIT_DEFAULT_S), "timeout_s")))
+        by = str(args.get("by", "text")).lower()
+        if by not in ("text", "name"):
+            raise ValueError("by must be text (OCR, default) or name (UI Automation)")
+        rect = None
+        if by == "text":
+            rect = self._ocr_rect_abs(args)
+        t0 = time.monotonic()
+        end = t0 + timeout
+        polls = 0
+        while True:
+            polls += 1
+            if by == "text":
+                _raw, lines = self._ocr_lines(rect)
+                found, hits, kind = find_text(text, lines)
+                matches = [{"text": h["text"], "rect": h["rect"], "center": h["center"]} for h in hits[:10]]
+            else:
+                left = max(0.5, min(FIND_TIMEOUT_S, end - time.monotonic()))
+                try:
+                    _ref, _t, els, _tr, _dl = self._find_elements(dict(args, name=text), budget=left)
+                except NotFound:
+                    els = []   # the window may not exist yet; that's what we're waiting for
+                found, matches, kind = bool(els), els[:10], "element" if els else None
+            now = time.monotonic()
+            if found or now >= end:
+                break
+            time.sleep(min(WAIT_POLL_PAUSE, end - now))
+        return self._ok({"found": found, "by": by, "kind": kind, "polls": polls, "timeout_s": timeout,
+                         "elapsed_s": round(time.monotonic() - t0, 2), "space": "screen", "matches": matches},
+                        note=("found" if found else "timed out") + f" after {polls} poll(s)")
 
     @staticmethod
     def _j(obj):

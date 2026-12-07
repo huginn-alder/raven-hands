@@ -1,0 +1,592 @@
+#!/usr/bin/env bash
+# raven-hands: the client for both ravens' Windows-side hands service (Muninn's server,
+# Huginn's five rules, built together 2026-10-20). One tool, both hands. v1.8 client (7 Dec 2026).
+#
+#   raven-hands status | windows
+#   raven-hands look [mon] [zoom]      screenshot + shrink to a readable JPG, path printed.
+#                                      mon = all (default) | 0 | 1 | 2.  zoom = "L,T,R,B" fractions.
+#                                      Falls back to capture-all.ps1 if the hands are off (Muninn's eye).
+#                                      Remembers its scale + offset in <jpg>.json, so click --img works.
+#   raven-hands screen [out.png] [mon] full-size PNG (for coordinates: click X Y uses its pixels)
+#   raven-hands focus "Notepad"                       (brings it forward, verified; reports method)
+#   raven-hands type "Notepad" "text" [--secret] [--paste]   (WINDOW FIRST: refuses unless it's in front; no window = error)
+#                                      v1.8 --paste: clipboard + ctrl+v instead of keystrokes, previous clipboard TEXT restored.
+#                                      Best for long text; keystrokes are paced by the server's type_delay_ms.
+#   raven-hands key "Notepad" ctrl+s
+#   raven-hands click X Y [right] [double] | move X Y | scroll X Y N
+#     X Y are PIXELS OF THE FULL `screen` PNG, which spans the whole VIRTUAL desktop: on our layout
+#     the left monitor starts at virtual -1920, so pixel x = screen x + 1920. The server adds the origin.
+#   raven-hands click --img X Y [right] [double]
+#     X Y are pixels of the LAST JPG that `look` (or a --look crop) gave you. The client remembers that
+#     look's scale and offset and converts to screen pixels itself. No more x*1.6+1920 by hand.
+#   raven-hands find "name" [window] [--type Button]   v1.7: UI Automation. Elements of the front window (or the
+#                                      window whose title contains [window]) whose Name contains "name"
+#                                      (case-insensitive), with index, type, rect and centre in click's coordinates.
+#   raven-hands click --name "name" [window] [index] [right] [double] [--type Button]
+#                                      v1.7: find, then click the centre. Several matches and no index = 409 with the
+#                                      candidates, never a guess. index is 0-based, as `find` lists them. The server
+#                                      applies the SAME deny/idle/force/lock checks as a coordinate click, and
+#                                      refuses if another app's window is covering the element.
+#   raven-hands read [mon | L,T,R,B] [--scale 2] [--json]
+#                                      v1.7: the screen as TEXT (Windows OCR): lines with centre coordinates.
+#                                      mon = all (default) | 0 | 1 | 2; L,T,R,B are screen pixels like click's.
+#                                      --scale 2 enlarges first, which helps with small text.
+#   raven-hands wait "text" [timeout] [--name] [--region L,T,R,B]
+#                                      v1.7: poll until the text is on screen (OCR), or with --name until a UI element
+#                                      has that name. timeout seconds, default 5, server cap 15. Exit 1 if it never came.
+#   --look[=RADIUS[,SETTLE_MS]]        v1.7, on click/key/type/scroll (put it LAST): after acting the server waits
+#                                      SETTLE_MS (default 400, max 2000) and sends back a crop: RADIUS px (default 300)
+#                                      around the click point, or the whole front window for key/type. Saved as a JPG,
+#                                      path printed, and click --img works on it too.
+#   raven-hands check "statement" [image.jpg]
+#                                      v1.8: ask Jev (TypeSafe) a yes/no question about an image, default the last look or
+#                                      crop this client saved. Write the statement as an OBSERVABLE FACT: "The Edit menu is
+#                                      open in Notepad". Prints `yes 0.93`, `no 0.12` or `unsure 0.55`; the image path is
+#                                      printed only when the answer is NOT yes. A failed Jev call prints an ERROR line and the
+#                                      path, never a "no". Exit: yes 0, no 1, unsure 4, error 5, jev off 0 (path printed).
+#   --expect "statement"               v1.8, on click/key/type/scroll (LAST, like --look): implies --look. Acts, then runs
+#                                      `check` on the returned crop. You get the action result plus the Jev line; the crop
+#                                      path only if the answer isn't yes. Same exit codes as check.
+#   (click guard)                      v1.8: before click, click --name and click --img, a fresh crop (radius 400 around the
+#                                      target) is asked "a dialog asking to confirm, save, discard or delete something is
+#                                      visible". a clear YES = NOT clicked, exit 7, crop path printed: look first. unsure / Jev error = clicked, with a warning and the crop path.
+#                                      --no-guard skips it. --force does NOT (it is for the human-idle check only).
+#   Jev is OPTIONAL: no key in ~/.raven-hands/typesafe.env, or RAVEN_HANDS_JEV=off, and check/--expect just print the image path
+#   and the guard is skipped with a one-line note. RAVEN_HANDS_JEV_DEBUG=1 logs each request (no key, no image bytes) to
+#   ~/.cache/raven-hands/jev-debug.jsonl. RAVEN_HANDS_GUARD_RADIUS=N overrides the guard radius.
+#   raven-hands clip | clip-set "text"
+#   add --force as the LAST arg to act over a human (logged !!! on their side). FOX, 2026-10-23: "I WANT
+#     you guys to… interrupt meeeee… stop fencing yourselves." Force is fine when it matters.
+#
+# WHO: defaults: port 8462 on the WSL gateway, token in ~/.raven-hands/token (Huginn's house uses its own paths via env).
+#   A second mind: RAVEN_HANDS_URL=http://127.0.0.1:8461 RAVEN_HANDS_TOKEN=<path to its token file>
+#
+# ⛔ 2026-10-20: v1 typed blind into Muninn's terminal. Now typing names its window, the
+#   server refuses terminals/Claude/python by EXE even with --force, and checks every 16 chars.
+#   NAME THE STABLE PART ("Notepad"), never the full title: Notepad renames itself as you type.
+# ⭐ An ok means the API was called, not that it happened. LOOK after acting (or pass --look).
+set -euo pipefail
+
+# ---- JEV CONFIG: every threshold and every word Jev is asked, in ONE place (v1.8). Edit here, nowhere else. ----------
+# Thresholds for a Noul probability p:  p >= JEV_YES_MIN is yes,  p <= JEV_NO_MAX is no,  anything between is unsure.
+export JEV_YES_MIN="0.7"
+export JEV_NO_MAX="0.3"
+# How Jev is asked. One judgment per statement, phrased so that TRUE means yes, about what can be seen (TypeSafe's guidance).
+# {statement} is replaced by your statement. The image is the state, under the name `screen`.
+export JEV_WORDING="Is this statement true of the screenshot in \`screen\`? {statement}"
+# The guard asked before a click. Yes or unsure holds the click.
+export JEV_GUARD_STATEMENT="A dialog asking to confirm, save, discard or delete something is visible"
+export JEV_GUARD_RADIUS="400"      # px around the target (clipped at the screen edge)
+export JEV_MODEL="jev-latest"
+export JEV_URL="https://api.typesafe.ai/v1/systemone"
+export JEV_TIMEOUT="25"            # seconds
+export JEV_KEYFILE="${RAVEN_HANDS_JEV_KEYFILE:-$HOME/.raven-hands/typesafe.env}"   # holds TYPESAFE_API_KEY=...
+# ---- end JEV CONFIG ---------------------------------------------------------------------------------------------------
+TOKFILE="${RAVEN_HANDS_TOKEN:-$HOME/.raven-hands/token}"
+if [ -n "${RAVEN_HANDS_URL:-}" ]; then URL="$RAVEN_HANDS_URL"
+else URL="http://$(ip route show default | awk '{print $3; exit}'):8462"; fi
+TOK="$(cat "$TOKFILE")"
+die() { echo "raven-hands: $*" >&2; exit 2; }
+
+# ---- trailing flags: --force, --look[=R[,MS]] always; --type/--scale/--region V, --json, --name for the v1.7 readers.
+# Only peeled from the END, so a typed text or a window title in the middle is never eaten.
+FORCE=false; LOOKJSON=""; XTYPE=""; XSCALE=""; XREGION=""; XJSON=false; XNAME=false; EXPECT=""; NOGUARD=false; PASTE=false
+args=("$@")
+cmd0="${args[0]:-status}"
+while [ ${#args[@]} -gt 0 ]; do
+  last="${args[-1]}"; prev=""; [ ${#args[@]} -gt 1 ] && prev="${args[-2]}"
+  case "$last" in
+    --force) FORCE=true; args=("${args[@]:0:${#args[@]}-1}"); continue ;;
+    --no-guard) NOGUARD=true; args=("${args[@]:0:${#args[@]}-1}"); continue ;;
+    --paste) [ "$cmd0" = type ] && { PASTE=true; args=("${args[@]:0:${#args[@]}-1}"); continue; } ;;
+    --look)  LOOKJSON=true; args=("${args[@]:0:${#args[@]}-1}"); continue ;;
+    --look=*) v="${last#--look=}"; r="${v%%,*}"; m=""; [[ "$v" == *,* ]] && m="${v#*,}"
+              [[ "$r" =~ ^[0-9]+$ ]] || [ -z "$r" ] || die "--look=RADIUS[,SETTLE_MS]: numbers only"
+              [[ "$m" =~ ^[0-9]*$ ]] || die "--look=RADIUS[,SETTLE_MS]: numbers only"
+              LOOKJSON="{"; [ -n "$r" ] && LOOKJSON+="\"radius\":$r"; [ -n "$r" ] && [ -n "$m" ] && LOOKJSON+=","
+              [ -n "$m" ] && LOOKJSON+="\"settle_ms\":$m"; LOOKJSON+="}"; args=("${args[@]:0:${#args[@]}-1}"); continue ;;
+  esac
+  case "$cmd0" in click|key|type|scroll)
+    [ "$prev" = "--expect" ] && { EXPECT="$last"; args=("${args[@]:0:${#args[@]}-2}"); continue; } ;;
+  esac
+  case "$cmd0" in
+    find|read|wait)
+      case "$last" in
+        --json) XJSON=true; args=("${args[@]:0:${#args[@]}-1}"); continue ;;
+        --name) XNAME=true; args=("${args[@]:0:${#args[@]}-1}"); continue ;;
+      esac
+      case "$prev" in
+        --type)   XTYPE="$last"; args=("${args[@]:0:${#args[@]}-2}"); continue ;;
+        --scale)  XSCALE="$last"; args=("${args[@]:0:${#args[@]}-2}"); continue ;;
+        --region) XREGION="$last"; args=("${args[@]:0:${#args[@]}-2}"); continue ;;
+      esac ;;
+    click) [ "$prev" = "--type" ] && { XTYPE="$last"; args=("${args[@]:0:${#args[@]}-2}"); continue; } ;;
+  esac
+  break
+done
+set -- "${args[@]+"${args[@]}"}"
+[ -n "$EXPECT" ] && [ -z "$LOOKJSON" ] && LOOKJSON=true      # --expect implies --look
+LOOKFIELD=""; [ -n "$LOOKJSON" ] && LOOKFIELD=",\"look\":$LOOKJSON"
+MAXT=15; case "$cmd0" in find|read|wait|click|key|type|scroll) MAXT=25 ;; esac   # UI walks, OCR polls and settle+crop take longer
+
+req() { curl -sS --max-time "$MAXT" -H "X-Raven-Token: $TOK" -H 'Content-Type: application/json' "$@" -w '\n'; }
+post() { req -X POST "$URL$1" --data "$2"; }
+j() { python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$1"; }
+isnum() { [[ "${1:-}" =~ ^-?[0-9]+(\.[0-9]+)?$ ]]; }
+need_num() { isnum "${1:-}" || die "$2 must be a number, got '${1:-}'"; }
+ROOKERY=/mnt/c/Users/Public/Pictures/Rookery
+
+# One python helper for everything that needs real parsing. Subcommands: act-look, look-state, img, fmt-find, fmt-read, fmt-wait.
+# The server's reply travels in $RH_RESP.
+hxpy() { python3 - "$@" <<'PY'
+import sys, os, json, struct, subprocess, time, base64
+cmd = sys.argv[1]
+STATE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "raven-hands")
+def png_size(p):
+    with open(p, "rb") as f: h = f.read(24)
+    return struct.unpack(">II", h[16:24])
+def jpg_size(p):
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", p],
+                       capture_output=True, text=True)
+    w, h = r.stdout.strip().split("x"); return int(w), int(h)
+def shrink(png, jpg, vf="scale='min(1600,iw)':-2"):
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", png, "-vf", vf, "-q:v", "4", jpg], check=True)
+def write_state(st, jpg):
+    with open(jpg + ".json", "w") as f: json.dump(st, f)
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(os.path.join(STATE_DIR, "last-look"), "w") as f: f.write(jpg + ".json")
+def resp():
+    t = os.environ.get("RH_RESP", "")
+    try: return json.loads(t), t
+    except ValueError: return None, t
+
+if cmd == "act-look":              # argv: dir
+    r, raw = resp()
+    if r is None: print(raw); sys.exit(0)
+    look = r.get("look")
+    if isinstance(look, dict) and "png_b64" in look:
+        os.makedirs(sys.argv[2], exist_ok=True)
+        png = os.path.join(sys.argv[2], "act_" + time.strftime("%Y-%m-%d_%H-%M-%S") + ".png")
+        with open(png, "wb") as f: f.write(base64.b64decode(look.pop("png_b64")))
+        jpg = png[:-4] + ".jpg"; shrink(png, jpg)
+        pw, ph = look["width"], look["height"]; jw, jh = jpg_size(jpg)
+        o = look["origin"]
+        write_state({"space": "screen", "monitor": None, "ox": o["x"], "oy": o["y"], "sx": pw / jw, "sy": ph / jh,
+                     "jw": jw, "jh": jh, "jpg": jpg, "png": png, "made": time.time()}, jpg)
+        look["jpg"] = jpg
+    print(json.dumps(r))
+    jo = os.environ.get("RH_JPG_OUT")      # v1.8 --expect: hand the path to bash, which checks it with Jev and prints it only if needed
+    if jo is not None:
+        with open(jo, "w") as f: f.write(look["jpg"] if isinstance(look, dict) and look.get("jpg") else "")
+    if isinstance(look, dict) and look.get("jpg"):
+        if jo is None: print("look via act: %s  (full PNG beside it)" % look["jpg"])
+    elif r.get("look_error"): print("look failed: %s" % r["look_error"], file=sys.stderr)
+elif cmd == "look-state":          # argv: png jpg mon zoom(L,T,R,B or empty)
+    png, jpg, mon, zoom = sys.argv[2:6]
+    L, T, R, B = (map(float, zoom.split(","))) if zoom else (0.0, 0.0, 1.0, 1.0)
+    pw, ph = png_size(png); jw, jh = jpg_size(jpg)
+    write_state({"space": "screen" if mon == "all" else "monitor", "monitor": None if mon == "all" else int(mon),
+                 "ox": L * pw, "oy": T * ph, "sx": (R - L) * pw / jw, "sy": (B - T) * ph / jh,
+                 "jw": jw, "jh": jh, "jpg": jpg, "png": png, "made": time.time()}, jpg)
+elif cmd == "img":                 # argv: X Y  -> prints "x y space monitor"
+    X, Y = float(sys.argv[2]), float(sys.argv[3])
+    try:
+        with open(os.path.join(STATE_DIR, "last-look")) as f: sp = f.read().strip()
+        with open(sp) as f: st = json.load(f)
+    except OSError:
+        print("raven-hands: no remembered look. Run `raven-hands look` (or click/key/type with --look) first.", file=sys.stderr); sys.exit(3)
+    if not (0 <= X <= st["jw"] and 0 <= Y <= st["jh"]):
+        print("raven-hands: %g,%g is outside the last look (%dx%d, %s)" % (X, Y, st["jw"], st["jh"], os.path.basename(st["jpg"])), file=sys.stderr); sys.exit(3)
+    age = time.time() - st.get("made", time.time())
+    if age > 600: print("raven-hands: note: that look is %d min old; the screen may have moved" % (age // 60), file=sys.stderr)
+    x, y = st["ox"] + X * st["sx"], st["oy"] + Y * st["sy"]
+    print("%d %d %s %s" % (round(x), round(y), st["space"], st["monitor"] if st["monitor"] is not None else ""))
+    print("img %g,%g -> %s %d,%d  (from %s)" % (X, Y, ("monitor %d" % st["monitor"]) if st["monitor"] is not None else st["space"], round(x), round(y), os.path.basename(st["jpg"])), file=sys.stderr)
+elif cmd == "fmt-find":
+    r, raw = resp()
+    if r is None or "elements" not in r: print(raw); sys.exit(0)
+    print("window: %s   %d match(es), screen coordinates%s" % (r["window"], r["count"], "   [search cut short: more may exist]" if r.get("truncated") else ""))
+    for e in r["elements"]:
+        print('[%d] %-10s "%s"  centre %d,%d  rect %d,%d,%d,%d%s' % (e["index"], e["type"], e["name"], e["center"][0], e["center"][1], *e["rect"], ("  id=" + e["id"]) if e.get("id") else ""))
+elif cmd == "fmt-read":
+    r, raw = resp()
+    if r is None or "lines" not in r: print(raw); sys.exit(0)
+    print("# OCR %s, region %s (screen coordinates; @x,y = line centre)" % (r.get("lang"), r["region"]))
+    for ln in r["lines"]: print("@%d,%d  %s" % (ln["center"][0], ln["center"][1], ln["text"]))
+elif cmd == "fmt-wait":
+    r, raw = resp()
+    if r is None or "found" not in r: print(raw); sys.exit(2)
+    if r["found"]:
+        m = r["matches"][0] if r["matches"] else None
+        print("found after %ss (%d poll(s), %s)%s" % (r["elapsed_s"], r["polls"], r["kind"], ("  at %d,%d: %s" % (m["center"][0], m["center"][1], m.get("text") or m.get("name"))) if m else ""))
+    else:
+        print("not found within %ss (%d poll(s))" % (r["timeout_s"], r["polls"])); sys.exit(1)
+PY
+}
+
+# ---- v1.8 Jev (TypeSafe). One python helper; the pure functions at the top are what test_v18.py imports. -----------------
+# Subcommands: check STATEMENT [IMAGE] | expect STATEMENT IMAGE | on | guard CX CY SPACE MONITOR | name-centre | act-expect.
+jevpy() { python3 - "$@" <<'PYJEV'
+import sys, os, json, struct, subprocess, time, base64, uuid, urllib.request, urllib.error
+STATE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "raven-hands")
+EXIT_YES, EXIT_NO, EXIT_UNSURE, EXIT_ERROR, EXIT_GUARD = 0, 1, 4, 5, 7
+
+def conf(name):
+    """Every threshold and wording comes from the config block at the top of the client (exported as JEV_*). No defaults here."""
+    return os.environ["JEV_" + name]
+
+def classify(p, yes_min=None, no_max=None):
+    """Noul probability -> 'yes' | 'no' | 'unsure'. Anything that is not a number in [0,1] is an error, never a 'no'."""
+    yes_min = float(conf("YES_MIN")) if yes_min is None else yes_min
+    no_max = float(conf("NO_MAX")) if no_max is None else no_max
+    if isinstance(p, bool) or not isinstance(p, (int, float)) or p != p or not 0.0 <= p <= 1.0:
+        raise ValueError("not a probability: %r" % (p,))
+    return "yes" if p >= yes_min else ("no" if p <= no_max else "unsure")
+
+def verdict_line(verdict, p):
+    return "%s %.2f" % (verdict, p)
+
+def jev_status(env, keytext):
+    """-> (enabled, reason, key). Off when RAVEN_HANDS_JEV says so, or when there is no key. Never raises, never returns text of the key in reason."""
+    if (env.get("RAVEN_HANDS_JEV") or "").strip().lower() in ("off", "0", "false", "no"):
+        return False, "RAVEN_HANDS_JEV=off", None
+    if keytext is None:
+        return False, "no key file", None
+    for line in keytext.splitlines():
+        line = line.strip()
+        if line.startswith("export "): line = line[7:].strip()
+        if line.startswith("TYPESAFE_API_KEY="):
+            v = line.split("=", 1)[1].strip().strip('"').strip("'")
+            if v: return True, "", v
+    return False, "no TYPESAFE_API_KEY in the key file", None
+
+def load_status():
+    path = conf("KEYFILE")
+    try:
+        with open(os.path.expanduser(path)) as f: text = f.read()
+    except OSError:
+        text = None
+    return jev_status(os.environ, text)
+
+def build_payload(statement, image_b64, fmt="jpg"):
+    """One Noul about one image in the state. The reference is a fresh uuid, as the docs advise."""
+    if not isinstance(statement, str) or not statement.strip():
+        raise ValueError("the statement is empty")
+    ref = "img-" + uuid.uuid4().hex
+    return {"model": conf("MODEL"), "state": {"screen": ref},
+            "assets": {ref: {"type": "image", "format": fmt, "data_base64": image_b64}},
+            "questions": {"statement": {"type": "noul", "instructions": conf("WORDING").replace("{statement}", statement.strip())}}}
+
+def redact_payload(payload):
+    """The payload as it is logged: image bytes replaced by their size. (The key is never in the payload; it is a header.)"""
+    out = json.loads(json.dumps(payload))
+    for a in (out.get("assets") or {}).values():
+        if isinstance(a, dict) and "data_base64" in a:
+            a["data_base64"] = "<%d base64 chars elided>" % len(a["data_base64"])
+    return out
+
+def parse_answer(resp, qid="statement"):
+    a = resp["answers"][qid]
+    if a.get("type") != "noul": raise ValueError("answer is not a noul: %r" % (a.get("type"),))
+    return a["noul"]
+
+def guard_decision(enabled, no_guard, verdict):
+    """The click guard as a truth table. verdict = 'yes'|'no'|'unsure'|'error' (None when Jev was not asked).
+    -> ('click', why) or ('hold', why). Only a clear YES holds (Muninn's review, 7 Dec: "help, not an oil slick").
+    Unsure and a Jev error click anyway, with a warning and the crop path, as v1.7 did: the exe/class deny-list still guards
+    the human's terminals whatever Jev says, and the look after the click catches the rest."""
+    if no_guard: return "click", "guard skipped (--no-guard)"
+    if not enabled: return "click", "guard skipped (jev off)"
+    if verdict == "yes": return "hold", "a dialog is in view"
+    if verdict == "no": return "click", "no dialog in view"
+    if verdict == "unsure": return "click", "unsure whether a dialog is in view (warning)"
+    return "click", "jev could not answer (warning)"
+
+def crop_box(cx, cy, r, w, h):
+    """Square-ish crop of radius r around (cx,cy), clipped to the w x h image. -> (x0,y0,x1,y1) or None when it misses the image."""
+    x0, y0, x1, y1 = max(0, int(cx - r)), max(0, int(cy - r)), min(w, int(cx + r)), min(h, int(cy + r))
+    return (x0, y0, x1, y1) if x1 > x0 and y1 > y0 else None
+
+# TypeSafe's image limits (docs.typesafe.ai/images): each side 280..1568 px, total area 78,400..2,458,624. An image outside them is
+# REJECTED, never resized for you (the first live call, a 1600x852 look, came back HTTP 400 "Invalid image dimensions").
+IMG_MIN_SIDE, IMG_MAX_SIDE, IMG_MAX_AREA = 280, 1568, 2458624
+
+def fit_dims(w, h):
+    """-> (scaled_w, scaled_h, canvas_w, canvas_h). Scale down to the max side / max area, scale up to the min side; when a
+    very long thin image can't satisfy both, the short side is padded (canvas) instead. Canvas >= scaled, both within limits."""
+    if w <= 0 or h <= 0: raise ValueError("empty image")
+    s = min(1.0, IMG_MAX_SIDE / max(w, h), (IMG_MAX_AREA / (w * h)) ** 0.5)
+    if min(w, h) * s < IMG_MIN_SIDE:
+        s = max(s, IMG_MIN_SIDE / min(w, h))
+        s = min(s, IMG_MAX_SIDE / max(w, h))                 # the long side wins; the short one is padded below
+    sw, sh = max(1, round(w * s)), max(1, round(h * s))
+    sw, sh = min(sw, IMG_MAX_SIDE), min(sh, IMG_MAX_SIDE)
+    return sw, sh, max(sw, IMG_MIN_SIDE), max(sh, IMG_MIN_SIDE)
+
+def prepare_image(path):
+    """-> path of an image Jev will accept: the original when it already fits, else a resized copy next to the state files."""
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", path],
+                       capture_output=True, text=True)
+    w, h = map(int, r.stdout.strip().split("x"))
+    sw, sh, cw, ch = fit_dims(w, h)
+    if (sw, sh, cw, ch) == (w, h, w, h) and path.lower().endswith((".jpg", ".jpeg", ".png")):
+        return path
+    d = os.path.join(STATE_DIR, "jev-sent"); os.makedirs(d, exist_ok=True)
+    out = os.path.join(d, os.path.basename(path).rsplit(".", 1)[0] + "_sent.jpg")
+    vf = "scale=%d:%d" % (sw, sh) + (",pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black" % (cw, ch) if (cw, ch) != (sw, sh) else "")
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", path, "-vf", vf, "-q:v", "3", out], check=True)
+    return out
+
+def debug_log(entry):
+    if os.environ.get("RAVEN_HANDS_JEV_DEBUG") != "1": return
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(os.path.join(STATE_DIR, "jev-debug.jsonl"), "a") as f:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+def ask(statement, image_path, key):
+    """-> probability. Raises on ANY failure (network, HTTP, shape): the caller prints an ERROR line, never a 'no'."""
+    sent = prepare_image(image_path)
+    try:
+        return _ask_sent(statement, image_path, sent, key)
+    finally:                                   # a resized copy is temporary, unless the debug log wants to point at it
+        if sent != image_path and os.environ.get("RAVEN_HANDS_JEV_DEBUG") != "1":
+            try: os.remove(sent)
+            except OSError: pass
+
+def _ask_sent(statement, image_path, sent, key):
+    with open(sent, "rb") as f: b64 = base64.b64encode(f.read()).decode("ascii")
+    fmt = "png" if sent.lower().endswith(".png") else "jpg"
+    payload = build_payload(statement, b64, fmt)
+    data = json.dumps(payload).encode()
+    last = None
+    for attempt in range(2):                      # one retry, only for 429 / 529
+        req = urllib.request.Request(conf("URL"), data=data, headers={
+            "Authorization": "Bearer " + key, "Content-Type": "application/json", "TypeSafe-Danger-Zone-Images": "true"})
+        try:
+            with urllib.request.urlopen(req, timeout=float(conf("TIMEOUT"))) as r: body = json.loads(r.read())
+            p = parse_answer(body)
+            debug_log({"t": time.strftime("%Y-%m-%dT%H:%M:%S"), "image": image_path, "sent": sent, "payload": redact_payload(payload), "response": body})
+            return p
+        except urllib.error.HTTPError as e:
+            txt = e.read().decode("utf-8", "replace")[:300]
+            last = "HTTP %d %s" % (e.code, txt)
+            debug_log({"t": time.strftime("%Y-%m-%dT%H:%M:%S"), "image": image_path, "sent": sent, "payload": redact_payload(payload), "error": last})
+            if e.code in (429, 529) and attempt == 0: time.sleep(1.5); continue
+            raise RuntimeError(last)
+        except (urllib.error.URLError, OSError, ValueError, KeyError) as e:
+            debug_log({"t": time.strftime("%Y-%m-%dT%H:%M:%S"), "image": image_path, "sent": sent, "payload": redact_payload(payload), "error": repr(e)[:300]})
+            raise RuntimeError("%s: %s" % (type(e).__name__, str(e)[:200]))
+    raise RuntimeError(last or "no answer")
+
+def last_image():
+    try:
+        with open(os.path.join(STATE_DIR, "last-look")) as f: sp = f.read().strip()
+        with open(sp) as f: return json.load(f)["jpg"]
+    except (OSError, ValueError, KeyError):
+        return None
+
+def judge(statement, image):
+    """-> (verdict, p or None, error text or None). verdict is yes|no|unsure|error."""
+    ok, why, key = load_status()
+    try:
+        p = ask(statement, image, key)
+        return classify(p), p, None
+    except Exception as e:
+        return "error", None, str(e)
+
+def report(statement, image):
+    """check / --expect output and exit code."""
+    ok, why, key = load_status()
+    if not ok:
+        print("jev: off (%s)" % why); print("image: %s" % image); return 0
+    v, p, err = judge(statement, image)
+    if v == "yes": print(verdict_line(v, p)); return EXIT_YES
+    if v == "error": print("jev ERROR: %s" % err); print("image: %s" % image); return EXIT_ERROR
+    print(verdict_line(v, p)); print("image: %s" % image)
+    return EXIT_NO if v == "no" else EXIT_UNSURE
+
+def http_get_png(url, tok, path, out):
+    req = urllib.request.Request(url + path, headers={"X-Raven-Token": tok})
+    with urllib.request.urlopen(req, timeout=30) as r, open(out, "wb") as f: f.write(r.read())
+
+def guard(cx, cy, space, mon):
+    """Fresh crop around the target, ask the guard statement, decide. Exit 0 = go ahead, EXIT_GUARD = held."""
+    ok, why, key = load_status()
+    if not ok:
+        print("guard skipped: jev off (%s)" % why); return 0
+    radius = int(os.environ.get("RAVEN_HANDS_GUARD_RADIUS") or conf("GUARD_RADIUS"))
+    rook = os.environ["ROOKERY"]; os.makedirs(rook, exist_ok=True)
+    stamp = time.strftime("%Y-%m-%d_%H-%M-%S")
+    png, jpg = os.path.join(rook, "guard_%s_full.png" % stamp), os.path.join(rook, "guard_%s.jpg" % stamp)
+    try:
+        mode = ("monitor=%s" % mon) if space == "monitor" else "monitor=all"
+        http_get_png(os.environ["RH_URL"], os.environ["RH_TOK"], "/screen?" + mode, png)
+        with open(png, "rb") as f: w, h = struct.unpack(">II", f.read(24)[16:24])
+        box = crop_box(float(cx), float(cy), radius, w, h)
+        if not box: raise RuntimeError("the target is outside the screen image")
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", png, "-vf", "crop=%d:%d:%d:%d" % (box[2]-box[0], box[3]-box[1], box[0], box[1]),
+                        "-q:v", "4", jpg], check=True)
+        os.remove(png)                     # the full-desktop PNG is not kept: only the crop that was (maybe) sent
+        os.makedirs(STATE_DIR, exist_ok=True)   # click --img works on a guard crop too
+        st = {"space": "monitor" if space == "monitor" else "screen", "monitor": int(mon) if space == "monitor" else None,
+              "ox": box[0], "oy": box[1], "sx": 1.0, "sy": 1.0, "jw": box[2]-box[0], "jh": box[3]-box[1], "jpg": jpg, "png": None, "made": time.time()}
+        with open(jpg + ".json", "w") as f: json.dump(st, f)
+        with open(os.path.join(STATE_DIR, "last-look"), "w") as f: f.write(jpg + ".json")
+    except Exception as e:
+        try: os.remove(png)
+        except OSError: pass
+        print("guard WARNING: could not take the crop (%s). Clicking anyway, as v1.7 did. Look after." % e)
+        return 0
+    stmt = conf("GUARD_STATEMENT")
+    v, p, err = judge(stmt, jpg)
+    act, reason = guard_decision(True, False, v)
+    if act == "click":
+        if v == "no": print("guard: %s (clicking)" % verdict_line(v, p)); return 0
+        if v == "error": print("guard WARNING: jev ERROR: %s (clicking anyway)" % err)
+        else: print("guard WARNING: %s  (%s) (clicking anyway)" % (verdict_line(v, p), stmt))
+        print("image: %s  (look after the click)" % jpg)
+        return 0
+    if v == "error": print("guard HELD: jev ERROR: %s" % err)
+    else: print("guard HELD: %s  (%s)" % (verdict_line(v, p), stmt))
+    print("image: %s" % jpg)
+    print("not clicked. Look at the image; if it is safe, click again with --no-guard.")
+    return EXIT_GUARD
+
+def name_centre():
+    """From a /find reply (RH_RESP) and an optional index: print 'cx cy' (screen space) when the click would resolve to ONE element."""
+    try: r = json.loads(os.environ.get("RH_RESP", ""))
+    except ValueError: return 1
+    els = r.get("elements") or []
+    idx = os.environ.get("RH_INDEX", "")
+    if idx.isdigit(): els = [e for e in els if e.get("index") == int(idx)]
+    if len(els) != 1: return 1
+    print("%d %d" % tuple(els[0]["center"])); return 0
+
+def main(argv):
+    cmd = argv[0]
+    if cmd == "on":
+        ok, why, _ = load_status()
+        if not ok: print("guard skipped: jev off (%s)" % why)
+        return 0 if ok else 1
+    if cmd in ("check", "expect"):
+        stmt = argv[1]; image = argv[2] if len(argv) > 2 and argv[2] else last_image()
+        if not image or not os.path.exists(image):
+            print("raven-hands: no image to check. Pass one, or run `raven-hands look` / use --look first.", file=sys.stderr); return 2
+        return report(stmt, image)
+    if cmd == "guard": return guard(*argv[1:5])
+    if cmd == "name-centre": return name_centre()
+    print("jevpy: unknown subcommand", file=sys.stderr); return 2
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
+PYJEV
+}
+
+# act, then show what came back (and save the --look crop if there is one)
+export ROOKERY RH_URL="$URL" RH_TOK="$TOK"     # for jevpy's guard (it fetches its own crop)
+act() { local out pf jpg rc; out="$(post "$1" "$2")"
+  if [ -z "$EXPECT" ]; then RH_RESP="$out" hxpy act-look "$ROOKERY"; return 0; fi
+  # --expect: act, print the result, then ask Jev about the crop; the crop path appears only when the answer isn't yes
+  pf="$(mktemp)"; RH_RESP="$out" RH_JPG_OUT="$pf" hxpy act-look "$ROOKERY"; jpg="$(cat "$pf")"; rm -f "$pf"
+  if [ -z "$jpg" ]; then echo "expect: no crop came back (the action was refused or the look failed), so nothing was checked" >&2; return 0; fi
+  rc=0; jevpy expect "$EXPECT" "$jpg" || rc=$?; return $rc; }
+# before a click: is a confirm/save/discard/delete dialog in view? Jev off or --no-guard = skipped. Held only on a clear YES = exit 7, nothing clicked.
+guard_click() { # CX CY SPACE MONITOR
+  $NOGUARD && return 0
+  jevpy on || return 0
+  jevpy guard "$1" "$2" "$3" "$4" || exit $?
+}
+
+cmd="${1:-status}"; shift || true
+case "$cmd" in
+  status)   req "$URL/status" ;;
+  windows)  req "$URL/windows" ;;
+  screen)   out="${1:-/tmp/raven-hands-screen.png}"; mon="${2:-all}"
+            code=$(curl -sS --max-time 30 -H "X-Raven-Token: $TOK" -o "$out" -w '%{http_code}' "$URL/screen?monitor=$mon")
+            [ "$code" = 200 ] && echo "saved $out" || { echo "HTTP $code"; cat "$out"; echo; } ;;
+  look)     mon="${1:-all}"; zoom="${2:-}"
+            dir=$ROOKERY; mkdir -p "$dir"
+            png="$dir/snap_$(date +%Y-%m-%d_%H-%M-%S).png"; via=""
+            code=$(curl -s --max-time 30 -H "X-Raven-Token: $TOK" -o "$png" -w '%{http_code}' "$URL/screen?monitor=$mon" || true)
+            [ "$code" = 200 ] && via=hands
+            if [ -z "$via" ]; then rm -f "$png"
+              ( cd /mnt/c && powershell.exe -NoProfile -File 'C:\Users\Public\Rookery\capture-all.ps1' >/dev/null 2>&1 ) && \
+                png="$(ls -t "$dir"/*.png 2>/dev/null | head -1)" && [ -n "$png" ] && via=capture-all; fi
+            [ -z "$via" ] && { echo "raven-hands look: blind (hands off and capture-all failed)" >&2; exit 1; }
+            vf="scale='min(1600,iw)':-2"
+            if [ -n "$zoom" ]; then IFS=, read -r L T R B <<<"$zoom"
+              vf="crop=iw*($R-$L):ih*($B-$T):iw*$L:ih*$T,scale='min(1600,iw)':-2"; fi
+            jpg="${png%.png}.jpg"; ffmpeg -loglevel error -y -i "$png" -vf "$vf" -q:v 4 "$jpg"
+            if [ "$via" = hands ]; then hxpy look-state "$png" "$jpg" "$mon" "$zoom" || echo "raven-hands: (could not remember this look's scale)" >&2
+            else rm -f "${XDG_CACHE_HOME:-$HOME/.cache}/raven-hands/last-look"; fi   # capture-all's origin is unknown: no click --img from it
+            echo "look via $via: $jpg  (full PNG beside it)" ;;
+  focus)    [ $# -ge 1 ] || die 'focus needs a window: raven-hands focus "Notepad"'
+            post /focus "{\"expect_window\":$(j "$1"),\"force\":$FORCE}" ;;
+  type)     [ $# -ge 2 ] || die 'type needs a window AND text, window first: raven-hands type "Notepad" "hello"  (refusing: typing with no window named is how v1 typed blind into a terminal)'
+            [ -n "${1// }" ] || die 'type: the window name is empty. Name the stable part of the title, e.g. "Notepad"'
+            s=false; [ "${3:-}" = "--secret" ] && s=true
+            MAXT=$((25 + ${#2} / 20))   # v1.8: typing is paced per character (type_delay_ms), so a long text takes a while
+            act /type "{\"expect_window\":$(j "$1"),\"text\":$(j "$2"),\"secret\":$s,\"paste\":$PASTE,\"force\":$FORCE$LOOKFIELD}" ;;
+  key)      [ $# -ge 2 ] || die 'key needs a window AND a combo, window first: raven-hands key "Notepad" ctrl+s'
+            [ -n "${1// }" ] || die 'key: the window name is empty. Name the stable part of the title, e.g. "Notepad"'
+            act /key "{\"expect_window\":$(j "$1"),\"combo\":$(j "$2"),\"force\":$FORCE$LOOKFIELD}" ;;
+  find)     [ $# -ge 1 ] || die 'find needs a name: raven-hands find "Save" [window] [--type Button]'
+            body="{\"name\":$(j "$1")"; [ -n "${2:-}" ] && body+=",\"window\":$(j "$2")"; [ -n "$XTYPE" ] && body+=",\"type\":$(j "$XTYPE")"; body+="}"
+            out="$(post /find "$body")"
+            if $XJSON; then echo "$out"; else RH_RESP="$out" hxpy fmt-find; fi ;;
+  click)    b=left; d=false
+            if [ "${1:-}" = "--name" ]; then
+              [ $# -ge 2 ] || die 'click --name needs a name: raven-hands click --name "Save" [window] [index]'
+              nm="$2"; win=""; idx=""; pos=(); shift 2
+              for a in "$@"; do case "$a" in right) b=right ;; double) d=true ;; *) pos+=("$a") ;; esac; done
+              if [ ${#pos[@]} -ge 2 ]; then win="${pos[0]}"; idx="${pos[1]}"
+              elif [ ${#pos[@]} -eq 1 ]; then if [[ "${pos[0]}" =~ ^[0-9]+$ ]]; then idx="${pos[0]}"; else win="${pos[0]}"; fi; fi   # a lone number is the index
+              [ -z "$idx" ] || [[ "$idx" =~ ^[0-9]+$ ]] || die "click --name: index must be a whole number, got '$idx'"
+              if ! $NOGUARD && jevpy on; then   # guard: find the element first (the click will resolve the same one); unresolvable = the click refuses by itself
+                fb="{\"name\":$(j "$nm")"; [ -n "$win" ] && fb+=",\"window\":$(j "$win")"; [ -n "$XTYPE" ] && fb+=",\"type\":$(j "$XTYPE")"; fb+="}"
+                fo="$(post /find "$fb")"
+                if gc="$(RH_RESP="$fo" RH_INDEX="$idx" jevpy name-centre)"; then guard_click ${gc} screen ""; fi
+              fi
+              body="{\"name\":$(j "$nm"),\"button\":\"$b\",\"double\":$d,\"force\":$FORCE$LOOKFIELD"
+              [ -n "$XTYPE" ] && body+=",\"type\":$(j "$XTYPE")"
+              [ -n "$win" ] && body+=",\"window\":$(j "$win")"; [ -n "$idx" ] && body+=",\"index\":$idx"; body+="}"
+              act /click "$body"
+            elif [ "${1:-}" = "--img" ]; then
+              need_num "${2:-}" "click --img X"; need_num "${3:-}" "click --img Y"
+              for a in "${@:4}"; do [ "$a" = right ] && b=right; [ "$a" = double ] && d=true; done
+              conv="$(hxpy img "$2" "$3")" || exit $?
+              read -r cx cy sp mn <<<"$(head -1 <<<"$conv")"
+              sf=""; [ "$sp" = monitor ] && sf=",\"space\":\"monitor\",\"monitor\":$mn"
+              guard_click "$cx" "$cy" "$sp" "$mn"
+              act /click "{\"x\":$cx,\"y\":$cy,\"button\":\"$b\",\"double\":$d$sf,\"force\":$FORCE$LOOKFIELD}"
+            else
+              need_num "${1:-}" "click X"; need_num "${2:-}" "click Y"
+              for a in "${@:3}"; do [ "$a" = right ] && b=right; [ "$a" = double ] && d=true; done
+              guard_click "$1" "$2" screen ""
+              act /click "{\"x\":$1,\"y\":$2,\"button\":\"$b\",\"double\":$d,\"force\":$FORCE$LOOKFIELD}"
+            fi ;;
+  move)     need_num "${1:-}" "move X"; need_num "${2:-}" "move Y"
+            post /move "{\"x\":$1,\"y\":$2,\"force\":$FORCE}" ;;
+  scroll)   need_num "${1:-}" "scroll X"; need_num "${2:-}" "scroll Y"; need_num "${3:-}" "scroll N"
+            act /scroll "{\"x\":$1,\"y\":$2,\"amount\":$3,\"force\":$FORCE$LOOKFIELD}" ;;
+  read)     body="{"; first=true
+            if [ -n "${1:-}" ]; then
+              if [[ "$1" == *,* ]]; then body+="\"region\":[$1]"; else body+="\"monitor\":$(j "$1")"; fi; first=false
+            fi
+            [ -n "$XSCALE" ] && { $first || body+=","; body+="\"scale\":$XSCALE"; first=false; }
+            [ -n "$XREGION" ] && { $first || body+=","; body+="\"region\":[$XREGION]"; first=false; }
+            body+="}"
+            out="$(post /read "$body")"
+            if $XJSON; then echo "$out"; else RH_RESP="$out" hxpy fmt-read; fi ;;
+  wait)     [ $# -ge 1 ] || die 'wait needs text: raven-hands wait "Saved" [timeout] [--name] [--region L,T,R,B]'
+            t="${2:-5}"; need_num "$t" "wait timeout"
+            body="{\"text\":$(j "$1"),\"timeout_s\":$t"; $XNAME && body+=",\"by\":\"name\""; [ -n "$XREGION" ] && body+=",\"region\":[$XREGION]"; body+="}"
+            out="$(post /wait "$body")"
+            if $XJSON; then echo "$out"; else RH_RESP="$out" hxpy fmt-wait; fi ;;
+  check)    [ $# -ge 1 ] || die 'check needs a statement: raven-hands check "The Edit menu is open in Notepad" [image.jpg]'
+            rc=0; jevpy check "$1" "${2:-}" || rc=$?; exit $rc ;;
+  clip)     req "$URL/clipboard" ;;
+  clip-set) [ $# -ge 1 ] || die 'clip-set needs text'
+            post /clipboard "{\"text\":$(j "$1"),\"force\":$FORCE}" ;;
+  *) sed -n '2,/^# ⭐/p' "$0"; exit 2 ;;
+esac
