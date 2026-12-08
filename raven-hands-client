@@ -137,7 +137,10 @@ need_num() { isnum "${1:-}" || die "$2 must be a number, got '${1:-}'"; }
 ROOKERY=/mnt/c/Users/Public/Pictures/Rookery
 
 # One python helper for everything that needs real parsing. Subcommands: act-look, look-state, img, fmt-find, fmt-read, fmt-wait.
-# The server's reply travels in $RH_RESP.
+# The server's reply travels in a FILE ($RH_RESP_FILE), not an env var: a window-sized --look reply is bigger than
+# Linux's 128 KB per-variable limit and died with "Argument list too long".
+RHF="$(mktemp "${TMPDIR:-/tmp}/raven-hands-resp.XXXXXX")"; trap 'rm -f "$RHF"' EXIT
+rh() { printf '%s' "$1" > "$RHF"; echo "$RHF"; }
 hxpy() { python3 - "$@" <<'PY'
 import sys, os, json, struct, subprocess, time, base64
 cmd = sys.argv[1]
@@ -156,7 +159,8 @@ def write_state(st, jpg):
     os.makedirs(STATE_DIR, exist_ok=True)
     with open(os.path.join(STATE_DIR, "last-look"), "w") as f: f.write(jpg + ".json")
 def resp():
-    t = os.environ.get("RH_RESP", "")
+    f = os.environ.get("RH_RESP_FILE")
+    t = open(f, encoding="utf-8").read() if f else os.environ.get("RH_RESP", "")
     try: return json.loads(t), t
     except ValueError: return None, t
 
@@ -454,7 +458,7 @@ def guard(cx, cy, space, mon):
 
 def name_centre():
     """From a /find reply (RH_RESP) and an optional index: print 'cx cy' (screen space) when the click would resolve to ONE element."""
-    try: r = json.loads(os.environ.get("RH_RESP", ""))
+    try: _f = os.environ.get("RH_RESP_FILE"); r = json.loads(open(_f, encoding="utf-8").read() if _f else os.environ.get("RH_RESP", ""))
     except ValueError: return 1
     els = r.get("elements") or []
     idx = os.environ.get("RH_INDEX", "")
@@ -485,9 +489,9 @@ PYJEV
 # act, then show what came back (and save the --look crop if there is one)
 export ROOKERY RH_URL="$URL" RH_TOK="$TOK"     # for jevpy's guard (it fetches its own crop)
 act() { local out pf jpg rc; out="$(post "$1" "$2")"
-  if [ -z "$EXPECT" ]; then RH_RESP="$out" hxpy act-look "$ROOKERY"; return 0; fi
+  if [ -z "$EXPECT" ]; then RH_RESP_FILE="$(rh "$out")" hxpy act-look "$ROOKERY"; return 0; fi
   # --expect: act, print the result, then ask Jev about the crop; the crop path appears only when the answer isn't yes
-  pf="$(mktemp)"; RH_RESP="$out" RH_JPG_OUT="$pf" hxpy act-look "$ROOKERY"; jpg="$(cat "$pf")"; rm -f "$pf"
+  pf="$(mktemp)"; RH_RESP_FILE="$(rh "$out")" RH_JPG_OUT="$pf" hxpy act-look "$ROOKERY"; jpg="$(cat "$pf")"; rm -f "$pf"
   if [ -z "$jpg" ]; then echo "expect: no crop came back (the action was refused or the look failed), so nothing was checked" >&2; return 0; fi
   rc=0; jevpy expect "$EXPECT" "$jpg" || rc=$?; return $rc; }
 # before a click: is a confirm/save/discard/delete dialog in view? Jev off or --no-guard = skipped. Held only on a clear YES = exit 7, nothing clicked.
@@ -533,7 +537,7 @@ case "$cmd" in
   find)     [ $# -ge 1 ] || die 'find needs a name: raven-hands find "Save" [window] [--type Button]'
             body="{\"name\":$(j "$1")"; [ -n "${2:-}" ] && body+=",\"window\":$(j "$2")"; [ -n "$XTYPE" ] && body+=",\"type\":$(j "$XTYPE")"; body+="}"
             out="$(post /find "$body")"
-            if $XJSON; then echo "$out"; else RH_RESP="$out" hxpy fmt-find; fi ;;
+            if $XJSON; then echo "$out"; else RH_RESP_FILE="$(rh "$out")" hxpy fmt-find; fi ;;
   click)    b=left; d=false
             if [ "${1:-}" = "--name" ]; then
               [ $# -ge 2 ] || die 'click --name needs a name: raven-hands click --name "Save" [window] [index]'
@@ -545,7 +549,7 @@ case "$cmd" in
               if ! $NOGUARD && jevpy on; then   # guard: find the element first (the click will resolve the same one); unresolvable = the click refuses by itself
                 fb="{\"name\":$(j "$nm")"; [ -n "$win" ] && fb+=",\"window\":$(j "$win")"; [ -n "$XTYPE" ] && fb+=",\"type\":$(j "$XTYPE")"; fb+="}"
                 fo="$(post /find "$fb")"
-                if gc="$(RH_RESP="$fo" RH_INDEX="$idx" jevpy name-centre)"; then guard_click ${gc} screen ""; fi
+                if gc="$(RH_RESP_FILE="$(rh "$fo")" RH_INDEX="$idx" jevpy name-centre)"; then guard_click ${gc} screen ""; fi
               fi
               body="{\"name\":$(j "$nm"),\"button\":\"$b\",\"double\":$d,\"force\":$FORCE$LOOKFIELD"
               [ -n "$XTYPE" ] && body+=",\"type\":$(j "$XTYPE")"
@@ -577,12 +581,12 @@ case "$cmd" in
             [ -n "$XREGION" ] && { $first || body+=","; body+="\"region\":[$XREGION]"; first=false; }
             body+="}"
             out="$(post /read "$body")"
-            if $XJSON; then echo "$out"; else RH_RESP="$out" hxpy fmt-read; fi ;;
+            if $XJSON; then echo "$out"; else RH_RESP_FILE="$(rh "$out")" hxpy fmt-read; fi ;;
   wait)     [ $# -ge 1 ] || die 'wait needs text: raven-hands wait "Saved" [timeout] [--name] [--region L,T,R,B]'
             t="${2:-5}"; need_num "$t" "wait timeout"
             body="{\"text\":$(j "$1"),\"timeout_s\":$t"; $XNAME && body+=",\"by\":\"name\""; [ -n "$XREGION" ] && body+=",\"region\":[$XREGION]"; body+="}"
             out="$(post /wait "$body")"
-            if $XJSON; then echo "$out"; else RH_RESP="$out" hxpy fmt-wait; fi ;;
+            if $XJSON; then echo "$out"; else RH_RESP_FILE="$(rh "$out")" hxpy fmt-wait; fi ;;
   check)    [ $# -ge 1 ] || die 'check needs a statement: raven-hands check "The Edit menu is open in Notepad" [image.jpg]'
             rc=0; jevpy check "$1" "${2:-}" || rc=$?; exit $rc ;;
   clip)     req "$URL/clipboard" ;;
